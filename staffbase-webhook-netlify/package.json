@@ -1,0 +1,12 @@
+{
+  "name": "staffbase-webhook-netlify",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Staffbase outbound webhook -> News API, as a Netlify Function",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@netlify/blobs": "^11.1.15"
+  }
+}

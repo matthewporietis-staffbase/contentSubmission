@@ -1,0 +1,7 @@
+[build]
+  # Only the placeholder page is published, so the README and scripts aren't served.
+  publish = "public"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
