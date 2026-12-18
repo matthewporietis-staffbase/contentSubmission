@@ -113,10 +113,48 @@ function decodeSignature(text) {
 }
 
 function secretVariants(secret) {
-  const out = [{ label: 'raw', key: Buffer.from(secret, 'utf8') }];
-  const stripped = secret.replace(/^whsec_/, '');
-  if (/^[A-Za-z0-9+/]+={0,2}$/.test(stripped) && stripped.length >= 16) {
-    out.push({ label: 'base64', key: Buffer.from(stripped, 'base64') });
+  const s = secret.trim();
+  const out = [{ label: 'raw', key: Buffer.from(s, 'utf8') }];
+  const prefixMatch = s.match(/^([A-Za-z]+_)(.+)$/); // e.g. whsec_..., sbwh_...
+  const bases = prefixMatch ? [s, prefixMatch[2]] : [s];
+  for (const b of bases) {
+    if (b !== s) out.push({ label: 'raw without prefix', key: Buffer.from(b, 'utf8') });
+    if (/^[0-9a-f]+$/i.test(b) && b.length % 2 === 0 && b.length >= 32) {
+      out.push({ label: `hex${b !== s ? ' without prefix' : ''}`, key: Buffer.from(b, 'hex') });
+    }
+    if (/^[A-Za-z0-9+/_-]+={0,2}$/.test(b) && b.length >= 16) {
+      out.push({
+        label: `base64${b !== s ? ' without prefix' : ''}`,
+        key: Buffer.from(b.replace(/-/g, '+').replace(/_/g, '/'), 'base64'),
+      });
+    }
+  }
+  return out;
+}
+
+// All orderings of up to three of the ID/timestamp values, optionally prefixed
+// with "v1", joined by common separators, with the raw body last.
+function signedStringCandidates(values, body) {
+  const names = Object.keys(values).filter((k) => values[k]);
+  const orders = [[]];
+  const permute = (prefix, rest) => {
+    for (let i = 0; i < rest.length; i++) {
+      const next = [...prefix, rest[i]];
+      orders.push(next);
+      if (next.length < 3) permute(next, rest.filter((_, j) => j !== i));
+    }
+  };
+  permute([], names);
+
+  const out = [];
+  for (const order of orders) {
+    for (const v1 of [false, true]) {
+      for (const sep of ['.', '\n', ':', '']) {
+        const parts = [...(v1 ? ['v1'] : []), ...order.map((k) => values[k]), body];
+        const label = [...(v1 ? ['"v1"'] : []), ...order, 'body'].join(sep === '\n' ? '\\n' : sep || '+');
+        out.push([label, parts.join(sep)]);
+      }
+    }
   }
   return out;
 }
@@ -158,13 +196,9 @@ function verifyFormSignature(rawBody, headers, cfg) {
   if (given.length === 0) return { ok: false, reason: 'could not decode signature header', diag };
 
   const body = rawBody.toString('utf8');
-  const layouts = [
-    ['timestamp.body', `${ts}.${body}`],
-    ['id.timestamp.body', `${id}.${ts}.${body}`],
-    ['deliveryId.timestamp.body', `${deliveryId}.${ts}.${body}`],
-    ['timestamp+body', `${ts}${body}`],
-    ['body', body],
-  ];
+  const layouts = signedStringCandidates({ timestamp: ts, id, deliveryId, keyId }, body);
+  diag.secretLength = cfg.signingSecret.trim().length; // length only, never the secret
+  diag.bodyBytes = rawBody.length;
 
   for (const secret of secretVariants(cfg.signingSecret)) {
     for (const [label, signed] of layouts) {
