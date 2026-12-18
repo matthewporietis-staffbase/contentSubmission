@@ -24,7 +24,8 @@ const DEFAULT_BODY_QUESTION_ID = 'question-b486302d-15bb-4920-ac35-fb5d8f662d02'
 // ---------------------------------------------------------------------------
 
 function env(name, fallback) {
-  const value = globalThis.Netlify?.env.get(name) ?? process.env[name];
+  const raw = globalThis.Netlify?.env.get(name) ?? process.env[name];
+  const value = typeof raw === 'string' ? raw.trim() : raw; // pasted values often carry spaces or line breaks
   return value === undefined || value === '' ? fallback : value;
 }
 
@@ -98,9 +99,10 @@ function verifySignature(rawBody, headers, cfg) {
 // ---------------------------------------------------------------------------
 // Form webhook signature (X-Staffbase-Webhook-* headers)
 //
-// Staffbase sends Signature, Timestamp, Id, Delivery-Id and Key-Id headers.
-// The exact signed string isn't publicly documented, so this checks the
-// common HMAC-SHA256 layouts and logs which one matched.
+// Staffbase Forms signs each delivery with HMAC-SHA256 over
+//   v1.<timestamp>.<deliveryId>.<keyId>.<raw body>
+// taken from the X-Staffbase-Webhook-Timestamp, -Delivery-Id and -Key-Id
+// headers, and sends it as X-Staffbase-Webhook-Signature: v1=<base64url>.
 // ---------------------------------------------------------------------------
 
 function decodeSignature(text) {
@@ -132,33 +134,6 @@ function secretVariants(secret) {
   return out;
 }
 
-// All orderings of up to three of the ID/timestamp values, optionally prefixed
-// with "v1", joined by common separators, with the raw body last.
-function signedStringCandidates(values, body) {
-  const names = Object.keys(values).filter((k) => values[k]);
-  const orders = [[]];
-  const permute = (prefix, rest) => {
-    for (let i = 0; i < rest.length; i++) {
-      const next = [...prefix, rest[i]];
-      orders.push(next);
-      if (next.length < 3) permute(next, rest.filter((_, j) => j !== i));
-    }
-  };
-  permute([], names);
-
-  const out = [];
-  for (const order of orders) {
-    for (const v1 of [false, true]) {
-      for (const sep of ['.', '\n', ':', '']) {
-        const parts = [...(v1 ? ['v1'] : []), ...order.map((k) => values[k]), body];
-        const label = [...(v1 ? ['"v1"'] : []), ...order, 'body'].join(sep === '\n' ? '\\n' : sep || '+');
-        out.push([label, parts.join(sep)]);
-      }
-    }
-  }
-  return out;
-}
-
 function timestampAgeSec(ts) {
   if (/^\d+$/.test(ts)) {
     const n = Number(ts);
@@ -172,7 +147,6 @@ function timestampAgeSec(ts) {
 function verifyFormSignature(rawBody, headers, cfg) {
   const sigHeader = headers.get('x-staffbase-webhook-signature') || '';
   const ts = headers.get('x-staffbase-webhook-timestamp') || '';
-  const id = headers.get('x-staffbase-webhook-id') || '';
   const deliveryId = headers.get('x-staffbase-webhook-delivery-id') || '';
   const keyId = headers.get('x-staffbase-webhook-key-id') || '';
 
@@ -195,21 +169,18 @@ function verifyFormSignature(rawBody, headers, cfg) {
 
   if (given.length === 0) return { ok: false, reason: 'could not decode signature header', diag };
 
-  const body = rawBody.toString('utf8');
-  const layouts = signedStringCandidates({ timestamp: ts, id, deliveryId, keyId }, body);
+  if (!ts || !deliveryId || !keyId) return { ok: false, reason: 'missing timestamp, delivery ID or key ID header', diag };
   diag.secretLength = cfg.signingSecret.trim().length; // length only, never the secret
-  diag.bodyBytes = rawBody.length;
 
+  const prefix = Buffer.from(`v1.${ts}.${deliveryId}.${keyId}.`, 'utf8');
   for (const secret of secretVariants(cfg.signingSecret)) {
-    for (const [label, signed] of layouts) {
-      const expected = crypto.createHmac('sha256', secret.key).update(signed).digest();
-      if (given.some((g) => crypto.timingSafeEqual(g, expected))) {
-        return { ok: true, scheme: `${label}, ${secret.label} secret` };
-      }
+    const expected = crypto.createHmac('sha256', secret.key).update(prefix).update(rawBody).digest();
+    if (given.some((g) => crypto.timingSafeEqual(g, expected))) {
+      return { ok: true, scheme: `forms v1, ${secret.label} secret` };
     }
   }
 
-  return { ok: false, reason: 'form webhook signature did not match any known layout', diag };
+  return { ok: false, reason: 'form webhook signature did not match. Check STAFFBASE_SIGNING_SECRET', diag };
 }
 
 // ---------------------------------------------------------------------------
@@ -250,7 +221,8 @@ async function createNewsPost({ title, content }, externalId, cfg) {
   if (externalId) body.externalID = String(externalId);
   if (cfg.publish) body.published = 'true'; // omitted = draft
 
-  const res = await fetch(`${cfg.apiBaseUrl}/channels/${encodeURIComponent(cfg.channelId)}/posts`, {
+  const url = `${cfg.apiBaseUrl}/channels/${encodeURIComponent(cfg.channelId)}/posts`;
+  const res = await fetch(url, {
     method: 'POST',
     headers: {
       Authorization: `Basic ${cfg.apiToken}`,
@@ -261,8 +233,34 @@ async function createNewsPost({ title, content }, externalId, cfg) {
   });
 
   const text = await res.text();
-  if (!res.ok) throw new Error(`News API responded ${res.status}: ${text.slice(0, 500)}`);
+  if (!res.ok) {
+    const err = new Error(`News API responded ${res.status}: ${text.slice(0, 500)}`);
+    err.url = url;
+    err.status = res.status;
+    throw err;
+  }
   return text ? JSON.parse(text) : {};
+}
+
+// After a 404, list the channels this API token can see, to help find the right channel ID.
+async function listChannels(cfg) {
+  try {
+    const res = await fetch(`${cfg.apiBaseUrl}/channels?limit=100`, {
+      headers: { Authorization: `Basic ${cfg.apiToken}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    const text = await res.text();
+    if (!res.ok) return { status: res.status, body: text.slice(0, 300) };
+    const json = JSON.parse(text);
+    const items = Array.isArray(json) ? json : json.data || [];
+    return items.map((ch) => {
+      const loc = ch?.config?.localization || {};
+      const firstLocale = Object.values(loc)[0] || {};
+      return { id: ch.id, title: firstLocale.title || ch.title || null };
+    });
+  } catch (e) {
+    return { error: e.message };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -326,7 +324,9 @@ export default async (req) => {
     return Response.json({ ok: true, postId: created.id ?? null });
   } catch (err) {
     if (id) await store.delete(String(id)).catch(() => {}); // let a retry try again
-    log('error', 'failed to create news post', { id, error: err.message });
+    const extra = { id, error: err.message, url: err.url, channelIdLength: cfg.channelId.length };
+    if (err.status === 404) extra.channelsVisibleToToken = await listChannels(cfg);
+    log('error', 'failed to create news post', extra);
     return reply(502, 'news api call failed');
   }
 };
