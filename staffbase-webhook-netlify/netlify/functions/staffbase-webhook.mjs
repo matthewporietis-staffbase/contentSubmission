@@ -1,6 +1,8 @@
 // netlify/functions/staffbase-webhook.mjs
-// Netlify Function: receives Staffbase outbound webhooks, verifies the
-// signature, and creates a news post through the Staffbase News API.
+// Netlify Function: receives the Staffbase form webhook (form.submission.created),
+// verifies the signature, and creates a news post from the submission:
+//   form "Title" field         -> post title
+//   form "Content Body" field  -> post body
 //
 // Deployed at:  https://<your-site>.netlify.app/webhooks/staffbase
 // Config:       environment variables set in the Netlify UI (see README.md)
@@ -12,12 +14,18 @@ export const config = {
   path: '/webhooks/staffbase',
 };
 
+// Field IDs from the "CM News Submission Form" webhook schema.
+// Staffbase says these IDs never change, even when the form is edited.
+const DEFAULT_TITLE_QUESTION_ID = 'question-479f1d67-ab10-440d-a9a1-8088e4d7481e'; // "Title"
+const DEFAULT_BODY_QUESTION_ID = 'question-b486302d-15bb-4920-ac35-fb5d8f662d02'; // "Content Body"
+
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
 
 function env(name, fallback) {
-  return globalThis.Netlify?.env.get(name) ?? process.env[name] ?? fallback;
+  const value = globalThis.Netlify?.env.get(name) ?? process.env[name];
+  return value === undefined || value === '' ? fallback : value;
 }
 
 function loadConfig() {
@@ -26,10 +34,12 @@ function loadConfig() {
     apiToken: env('STAFFBASE_API_TOKEN'),
     apiBaseUrl: (env('STAFFBASE_API_BASE_URL') || '').replace(/\/+$/, ''),
     channelId: env('STAFFBASE_CHANNEL_ID'),
-    triggerEvents: (env('TRIGGER_EVENTS', '') || '')
+    triggerEvents: env('TRIGGER_EVENTS', 'form.submission.created')
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean),
+    titleQuestionId: env('TITLE_QUESTION_ID', DEFAULT_TITLE_QUESTION_ID),
+    bodyQuestionId: env('BODY_QUESTION_ID', DEFAULT_BODY_QUESTION_ID),
     publish: env('PUBLISH_POSTS') === 'true',
     locale: env('POST_LOCALE', 'en_US'),
     toleranceSec: Number(env('SIGNATURE_TOLERANCE_SECONDS', 300)),
@@ -41,12 +51,17 @@ function loadConfig() {
 // ---------------------------------------------------------------------------
 // Signature verification
 //
-// Staffbase sends:  Webhook-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256>
-// Signed string:    "<t>.<raw request body>"
+// Format: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">
+// Staffbase's outbound webhooks send this in "Webhook-Signature". The form
+// webhook uses X-Staffbase-Webhook-* headers, so that name is checked too.
 // ---------------------------------------------------------------------------
 
-function verifySignature(rawBody, header, cfg) {
-  if (!header) return { ok: false, reason: 'missing Webhook-Signature header' };
+const SIGNATURE_HEADERS = ['webhook-signature', 'x-staffbase-webhook-signature'];
+
+function verifySignature(rawBody, headers, cfg) {
+  const name = SIGNATURE_HEADERS.find((h) => headers.get(h));
+  if (!name) return { ok: false, reason: 'no signature header found' };
+  const header = headers.get(name);
 
   let timestamp;
   const signatures = [];
@@ -60,7 +75,7 @@ function verifySignature(rawBody, header, cfg) {
   }
 
   if (!timestamp || !/^\d+$/.test(timestamp) || signatures.length === 0) {
-    return { ok: false, reason: 'malformed Webhook-Signature header' };
+    return { ok: false, reason: `unrecognised format in ${name} header` };
   }
 
   const age = Math.abs(Math.floor(Date.now() / 1000) - Number(timestamp));
@@ -78,38 +93,44 @@ function verifySignature(rawBody, header, cfg) {
     return given.length === expected.length && crypto.timingSafeEqual(given, expected);
   });
 
-  return matches ? { ok: true } : { ok: false, reason: 'signature mismatch' };
+  return matches ? { ok: true } : { ok: false, reason: `signature mismatch (${name} header)` };
 }
 
 // ---------------------------------------------------------------------------
-// Turn an event into a news post   <-- customise this
-//
-// Webhook payloads carry resource IDs in `data`, not full content. For a real
-// form flow you'll likely fetch the submission with that ID first.
+// Form submission -> news post
 // ---------------------------------------------------------------------------
 
-function buildPost(event) {
-  const data = event.data || {};
-  const rows = Object.entries(data)
-    .map(([key, value]) => {
-      const text = typeof value === 'string' ? value : JSON.stringify(value);
-      return `<li><strong>${escapeHtml(key)}:</strong> ${escapeHtml(text)}</li>`;
-    })
-    .join('');
+function findAnswerText(event, questionId) {
+  const answers = Array.isArray(event.answers) ? event.answers : [];
+  const answer = answers.find((a) => a && a.questionId === questionId);
+  return answer && typeof answer.value === 'string' ? answer.value.trim() : '';
+}
 
-  return {
-    title: `New submission (${eventType(event)})`,
-    teaser: 'Created automatically from a Staffbase webhook.',
-    content: `<p>A new submission came in.</p><ul>${rows}</ul>`,
-  };
+// The form sends plain text. Blank lines become paragraphs, single line breaks become <br>.
+function plainTextToHtml(text) {
+  if (!text) return '';
+  return text
+    .replace(/\r\n?/g, '\n')
+    .split(/\n\s*\n/)
+    .map((para) => para.trim())
+    .filter(Boolean)
+    .map((para) => `<p>${escapeHtml(para).replace(/\n/g, '<br>')}</p>`)
+    .join('\n');
+}
+
+function buildPost(event, cfg) {
+  const title = findAnswerText(event, cfg.titleQuestionId);
+  if (!title) return null;
+  const body = findAnswerText(event, cfg.bodyQuestionId);
+  return { title, content: plainTextToHtml(body) };
 }
 
 // ---------------------------------------------------------------------------
 // News API: POST /channels/{channelID}/posts
 // ---------------------------------------------------------------------------
 
-async function createNewsPost({ title, teaser, content }, externalId, cfg) {
-  const body = { contents: { [cfg.locale]: { title, teaser, content } } };
+async function createNewsPost({ title, content }, externalId, cfg) {
+  const body = { contents: { [cfg.locale]: { title, content } } };
   if (externalId) body.externalID = String(externalId);
   if (cfg.publish) body.published = 'true'; // omitted = draft
 
@@ -130,11 +151,6 @@ async function createNewsPost({ title, teaser, content }, externalId, cfg) {
 
 // ---------------------------------------------------------------------------
 // Handler
-//
-// Unlike the long-running server version, this does the work before replying.
-// Serverless functions can be frozen once they respond, and the News API call
-// fits easily in Netlify's time limit. It also means Staffbase's delivery
-// history shows whether the post was actually created.
 // ---------------------------------------------------------------------------
 
 export default async (req) => {
@@ -148,9 +164,10 @@ export default async (req) => {
 
   const raw = Buffer.from(await req.arrayBuffer()); // raw bytes, before any JSON parsing
 
-  const check = verifySignature(raw, req.headers.get('webhook-signature'), cfg);
+  const check = verifySignature(raw, req.headers, cfg);
   if (!check.ok) {
-    log('warn', 'delivery rejected', { reason: check.reason });
+    // Header names only (no values), to help match Staffbase's signing format.
+    log('warn', 'delivery rejected', { reason: check.reason, headersReceived: [...req.headers.keys()] });
     return reply(401, 'invalid signature');
   }
 
@@ -161,17 +178,22 @@ export default async (req) => {
     return reply(400, 'invalid JSON');
   }
 
-  const type = eventType(event);
-  const id = event.id;
-  log('info', 'event received', { id, type });
+  const type = event.eventType || event.type || 'unknown';
+  const id = event.eventId || event.id || req.headers.get('x-staffbase-webhook-id');
+  log('info', 'event received', { id, type, form: event.formTitle, submissionId: event.submissionId });
 
   if (!cfg.triggerEvents.includes(type)) {
-    log('info', 'event type not in TRIGGER_EVENTS, logged only', { type, payload: event });
+    log('info', 'event type not in TRIGGER_EVENTS, ignored', { type });
     return reply(200, 'ignored');
   }
 
+  const post = buildPost(event, cfg);
+  if (!post) {
+    log('warn', 'no Title answer in submission, skipped', { id, titleQuestionId: cfg.titleQuestionId });
+    return reply(200, 'ignored: no title');
+  }
+
   // Duplicate protection across invocations: claim the event id in Netlify Blobs.
-  // onlyIfNew makes the write fail if another delivery already claimed it.
   const store = getStore('staffbase-webhook-events');
   if (id) {
     const { modified } = await store.set(String(id), new Date().toISOString(), { onlyIfNew: true });
@@ -182,12 +204,11 @@ export default async (req) => {
   }
 
   try {
-    const created = await createNewsPost(buildPost(event), id, cfg);
-    log('info', 'news post created', { eventId: id, postId: created.id, published: cfg.publish });
+    const created = await createNewsPost(post, id, cfg);
+    log('info', 'news post created', { eventId: id, postId: created.id, title: post.title, published: cfg.publish });
     return Response.json({ ok: true, postId: created.id ?? null });
   } catch (err) {
-    // Release the claim so a retry of this delivery can try again.
-    if (id) await store.delete(String(id)).catch(() => {});
+    if (id) await store.delete(String(id)).catch(() => {}); // let a retry try again
     log('error', 'failed to create news post', { id, error: err.message });
     return reply(502, 'news api call failed');
   }
@@ -196,10 +217,6 @@ export default async (req) => {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-function eventType(event) {
-  return event.type || event.eventType || event.event || 'unknown';
-}
 
 function escapeHtml(text) {
   return String(text)
