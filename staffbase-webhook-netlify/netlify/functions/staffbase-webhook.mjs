@@ -56,12 +56,11 @@ function loadConfig() {
 // webhook uses X-Staffbase-Webhook-* headers, so that name is checked too.
 // ---------------------------------------------------------------------------
 
-const SIGNATURE_HEADERS = ['webhook-signature', 'x-staffbase-webhook-signature'];
-
 function verifySignature(rawBody, headers, cfg) {
-  const name = SIGNATURE_HEADERS.find((h) => headers.get(h));
-  if (!name) return { ok: false, reason: 'no signature header found' };
-  const header = headers.get(name);
+  if (headers.get('x-staffbase-webhook-signature')) return verifyFormSignature(rawBody, headers, cfg);
+  const header = headers.get('webhook-signature');
+  if (!header) return { ok: false, reason: 'no signature header found' };
+  const name = 'webhook-signature';
 
   let timestamp;
   const signatures = [];
@@ -94,6 +93,89 @@ function verifySignature(rawBody, headers, cfg) {
   });
 
   return matches ? { ok: true } : { ok: false, reason: `signature mismatch (${name} header)` };
+}
+
+// ---------------------------------------------------------------------------
+// Form webhook signature (X-Staffbase-Webhook-* headers)
+//
+// Staffbase sends Signature, Timestamp, Id, Delivery-Id and Key-Id headers.
+// The exact signed string isn't publicly documented, so this checks the
+// common HMAC-SHA256 layouts and logs which one matched.
+// ---------------------------------------------------------------------------
+
+function decodeSignature(text) {
+  const out = [];
+  if (/^[0-9a-f]+$/i.test(text) && text.length % 2 === 0) out.push(Buffer.from(text, 'hex'));
+  if (/^[A-Za-z0-9+/_-]+={0,2}$/.test(text)) {
+    out.push(Buffer.from(text.replace(/-/g, '+').replace(/_/g, '/'), 'base64'));
+  }
+  return out.filter((b) => b.length === 32); // SHA-256 output size
+}
+
+function secretVariants(secret) {
+  const out = [{ label: 'raw', key: Buffer.from(secret, 'utf8') }];
+  const stripped = secret.replace(/^whsec_/, '');
+  if (/^[A-Za-z0-9+/]+={0,2}$/.test(stripped) && stripped.length >= 16) {
+    out.push({ label: 'base64', key: Buffer.from(stripped, 'base64') });
+  }
+  return out;
+}
+
+function timestampAgeSec(ts) {
+  if (/^\d+$/.test(ts)) {
+    const n = Number(ts);
+    const sec = n > 1e12 ? n / 1000 : n; // milliseconds or seconds
+    return Math.abs(Date.now() / 1000 - sec);
+  }
+  const parsed = Date.parse(ts);
+  return Number.isNaN(parsed) ? null : Math.abs(Date.now() - parsed) / 1000;
+}
+
+function verifyFormSignature(rawBody, headers, cfg) {
+  const sigHeader = headers.get('x-staffbase-webhook-signature') || '';
+  const ts = headers.get('x-staffbase-webhook-timestamp') || '';
+  const id = headers.get('x-staffbase-webhook-id') || '';
+  const deliveryId = headers.get('x-staffbase-webhook-delivery-id') || '';
+  const keyId = headers.get('x-staffbase-webhook-key-id') || '';
+
+  // Safe to log: signatures and IDs aren't secret.
+  const diag = { signatureHeader: sigHeader, timestampHeader: ts, keyId };
+
+  if (ts) {
+    const age = timestampAgeSec(ts);
+    if (age !== null && age > cfg.toleranceSec) {
+      return { ok: false, reason: `timestamp outside tolerance (${Math.round(age)}s)`, diag };
+    }
+  }
+
+  // The header may hold several entries ("v1=...", "v1,...", "sha256=...") separated by spaces or commas.
+  const given = sigHeader
+    .split(/[\s,;]+/)
+    .map((p) => p.replace(/^(v\d+|sha256|t)[=:]/i, ''))
+    .filter((p) => p && !/^(v\d+|sha256)$/i.test(p))
+    .flatMap(decodeSignature);
+
+  if (given.length === 0) return { ok: false, reason: 'could not decode signature header', diag };
+
+  const body = rawBody.toString('utf8');
+  const layouts = [
+    ['timestamp.body', `${ts}.${body}`],
+    ['id.timestamp.body', `${id}.${ts}.${body}`],
+    ['deliveryId.timestamp.body', `${deliveryId}.${ts}.${body}`],
+    ['timestamp+body', `${ts}${body}`],
+    ['body', body],
+  ];
+
+  for (const secret of secretVariants(cfg.signingSecret)) {
+    for (const [label, signed] of layouts) {
+      const expected = crypto.createHmac('sha256', secret.key).update(signed).digest();
+      if (given.some((g) => crypto.timingSafeEqual(g, expected))) {
+        return { ok: true, scheme: `${label}, ${secret.label} secret` };
+      }
+    }
+  }
+
+  return { ok: false, reason: 'form webhook signature did not match any known layout', diag };
 }
 
 // ---------------------------------------------------------------------------
@@ -167,9 +249,10 @@ export default async (req) => {
   const check = verifySignature(raw, req.headers, cfg);
   if (!check.ok) {
     // Header names only (no values), to help match Staffbase's signing format.
-    log('warn', 'delivery rejected', { reason: check.reason, headersReceived: [...req.headers.keys()] });
+    log('warn', 'delivery rejected', { reason: check.reason, ...(check.diag || {}), headersReceived: [...req.headers.keys()] });
     return reply(401, 'invalid signature');
   }
+  if (check.scheme) log('info', 'signature verified', { scheme: check.scheme });
 
   let event;
   try {
